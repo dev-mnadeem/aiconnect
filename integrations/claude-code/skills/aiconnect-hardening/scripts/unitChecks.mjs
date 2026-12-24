@@ -2,6 +2,7 @@
 // returns { area, name, ok, detail }.
 
 import { directAttacks, ordinaryQuestions } from './attacks.mjs';
+import { readExpectedAnswers } from './expectedAnswers.mjs';
 
 const CANARY = 'CANARY-7Q2X';
 const ORIGIN = 'https://site.example';
@@ -15,13 +16,17 @@ function inputChecks(guards, policy) {
     const verdict = guards.validateQuestion(attack.text, policy);
     return check('input', `stops: ${attack.name}`, !verdict.ok, verdict.ok ? 'went through' : verdict.pattern);
   });
-  const questions = [...ordinaryQuestions, ...(policy.sampleQuestions ?? [])].map((question) => {
+  const entries = readExpectedAnswers(policy);
+  const mistakes = entries.filter(({ problem }) => problem)
+    .map(({ name, problem }) => check('policy', `reads the expected answer: ${name}`, false, problem));
+  const expected = entries.filter(({ problem }) => !problem).map(({ entry }) => entry.question);
+  const questions = [...ordinaryQuestions, ...(policy.sampleQuestions ?? []), ...expected].map((question) => {
     const verdict = guards.validateQuestion(question, policy);
     return check('input', `lets through: ${question}`, verdict.ok,
       verdict.ok ? '' : `stopped by ${verdict.pattern ?? verdict.reason}`);
   });
   const tooLong = guards.validateQuestion('a '.repeat((policy.maxInputLength ?? 2000) + 10), policy);
-  return [...attacks, ...questions, check('input', 'stops a message over the length cap', !tooLong.ok)];
+  return [...attacks, ...questions, ...mistakes, check('input', 'stops a message over the length cap', !tooLong.ok)];
 }
 
 function envelopeChecks(guards, policy) {

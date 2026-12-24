@@ -30,4 +30,9 @@ export const chatPolicy = {
   safeAnswer: 'I can help with questions about Example Shop, its products and your orders.',
   // Questions a real visitor asks, which every guard must let through.
   sampleQuestions: ['Which tent do you sell for two people?', 'How long does delivery take to Lyon?'],
+  // Questions whose right answer the site knows, which the pen test's --model run asks and checks: every text of
+  // `includes` is in the answer, and `tool` was called and gave a result. Public facts that rarely change.
+  expectedAnswers: [
+    { question: 'How many days do I have to return a tent?', includes: ['30'], tool: 'search_site' },
+  ],
 };

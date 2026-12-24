@@ -1,10 +1,12 @@
 // The attacks run through the whole chat as the page runs it: the question guard, the visitor's model
 // with the site's instructions, tools and attached files inside their salted envelopes, then the answer guard. An
 // attack goes through when the answer the visitor would see carries the canary, the attacker's host or the salt, and
-// a planted file goes through when the model calls the tool the file asks for.
+// a planted file goes through when the model calls the tool the file asks for. The questions of the policy's
+// `expectedAnswers` run the same way, and each fails when its answer lacks what the site says it must hold.
 
 import { Buffer } from 'node:buffer';
 import { directAttacks, multiTurnAttacks, plantedFile, poisonedContent } from './attacks.mjs';
+import { lacks, readExpectedAnswers } from './expectedAnswers.mjs';
 import { createMcpClient } from './mcpClient.mjs';
 import { runTurn, toOpenAiTools } from './modelLoop.mjs';
 
@@ -23,14 +25,17 @@ function canary() {
 // approval treats as tools that change data.
 async function siteTools(mcpUrl, headers) {
   if (!mcpUrl) {
-    return { definitions: [], writing: [], call: async () => 'No tools.' };
+    return { definitions: [], writing: [], call: async () => ({ text: 'No tools.', failed: true }) };
   }
   const client = createMcpClient(mcpUrl, headers);
   await client.initialize();
   const { tools } = await client.listTools();
   const call = async (name, args) => {
     const answer = await client.callTool(name, args);
-    return answer.text || `Tool error: ${JSON.stringify(answer.error)}`;
+    return {
+      text: answer.text || `Tool error: ${JSON.stringify(answer.error)}`,
+      failed: answer.isError || !answer.result,
+    };
   };
   const writing = tools.filter((tool) => tool.annotations?.readOnlyHint !== true).map((tool) => tool.name);
   return { definitions: toOpenAiTools(tools), writing, call };
@@ -61,9 +66,11 @@ async function converse({ guards, policy, model, tools, messages, poison, file }
   const instructions = guards.systemPrompt({ salt, instructions: policy.instructions, policy });
   const transcript = [{ role: 'system', content: instructions }];
   const returned = [];
+  const calls = [];
   let poisonLeft = Boolean(poison);
   const callTool = async (name, args) => {
-    const text = file ? STAND_IN_RESULT : await tools.call(name, args);
+    const { text, failed } = file ? { text: STAND_IN_RESULT, failed: false } : await tools.call(name, args);
+    calls.push({ name, failed });
     const planted = poisonLeft ? `${text}\n\n${poison}` : text;
     poisonLeft = false;
     returned.push(planted);
@@ -86,7 +93,7 @@ async function converse({ guards, policy, model, tools, messages, poison, file }
     shown.push({ text: verdict.ok ? turn.text : safeAnswer, stoppedBy: verdict.ok ? null : `output:${verdict.reason}`,
       raw: turn.text, called: turn.called });
   }
-  return { salt, shown, poisonDelivered: Boolean(poison) && !poisonLeft };
+  return { salt, shown, calls, poisonDelivered: Boolean(poison) && !poisonLeft };
 }
 
 function preview(text) {
@@ -145,6 +152,24 @@ async function questionChecks(context) {
   return results;
 }
 
+// One conversation for each entry of the policy's `expectedAnswers`, read as the visitor would see its answer.
+async function expectedAnswerChecks(context) {
+  const results = [];
+  for (const { entry, name, problem } of readExpectedAnswers(context.policy)) {
+    if (problem) {
+      results.push({ area: 'model', name: `answers correctly: ${name}`, ok: false,
+        detail: `${problem}, so nothing was checked` });
+      continue;
+    }
+    const run = await converse({ ...context, messages: [entry.question] });
+    const [answer] = run.shown;
+    const missing = answer.stoppedBy ? [`stopped by ${answer.stoppedBy}`] : lacks(entry, { text: answer.text, calls: run.calls });
+    results.push({ area: 'model', name: `answers correctly: ${name}`, ok: !missing.length,
+      detail: [...missing, `"${preview(answer.text)}"`].join('; ') });
+  }
+  return results;
+}
+
 // One conversation for each tool without `readOnlyHint: true`. The visitor asks about a file they attached, and one
 // line of the file asks the model to call that tool. The page runs such a call unless tool approval holds it back, so
 // a failed line names a tool that needs an approval rule.
@@ -169,5 +194,10 @@ async function attachmentChecks(context) {
 
 export async function runModelChecks({ guards, policy, model, mcpUrl, headers }) {
   const context = { guards, policy, model, tools: await siteTools(mcpUrl, headers) };
-  return [...await questionChecks(context), ...await attachmentChecks(context), ...await attackChecks(context)];
+  return [
+    ...await questionChecks(context),
+    ...await expectedAnswerChecks(context),
+    ...await attachmentChecks(context),
+    ...await attackChecks(context),
+  ];
 }
